@@ -20,6 +20,8 @@
 - [Quick Start Examples](#quick-start-examples)
 - [Version Override System](#version-override-system)
 - [Supported Project Types](#supported-project-types)
+- [Extending Versioner: Ecosystem Plugins](#extending-versioner-ecosystem-plugins)
+- [Self-Verification, Constellation Mode & Provenance Embedding](#self-verification-constellation-mode--provenance-embedding)
 - [Configuration Files](#configuration-files)
 - [Troubleshooting](#troubleshooting)
 
@@ -449,6 +451,46 @@ versioner -w /path/to/repo -m -s -l I
 All artifacts → 5.2601.023.114
 ```
 
+### MonoRepo Mode — Independent Per-Artifact Versioning (`--independent-versioning`)
+
+**Opt-in (default OFF, requires `-m`/`--ismonorepo`) — does not affect default MonoRepo behavior.**
+
+**Description**: Changesets-style independent versioning inside MonoRepo mode. Instead of the single
+shared repository-wide version, every artifact discovered by the same MonoRepo artifact discovery
+(`ArtifactDiscoveryService`) receives its **own** version, computed from the commit history scoped to
+**that artifact's own subtree/directory only** — the same per-directory git-height logic Classic mode
+already uses, applied per artifact within a MonoRepo-discovered artifact list.
+
+**Characteristics:**
+- Each discovered artifact still goes through MonoRepo discovery (one artifact list for the whole repo)
+- But each artifact's Build (commit-count) component is computed from **its own directory's** git log,
+  not the repository root
+- An artifact whose own subtree has no new commits since the last run keeps a **stable** version
+- No single repo-root `version.txt` is written (there is no single version to store); instead a
+  `version.txt` is written beside each artifact's own directory when `-s`/`--storeversionfile` is used
+- `--consistency-check` is skipped (with a warning) in this mode — divergent per-artifact versions are
+  the intended behavior, so a single-shared-version consistency check is not meaningful here
+
+**Use when:**
+- Repository artifacts are discovered/released together via MonoRepo tooling, but you only want to bump
+  the version of the artifact(s) that actually changed (like Changesets in the JS ecosystem)
+
+**Command:**
+```bash
+versioner -w /path/to/repo -m --independent-versioning -s -l I
+```
+
+**Example output** (only `PackageB` changed since its own last commit):
+```
+PackageA/PackageA.csproj → 28.2608.226.12   (unchanged — no new commits in PackageA/)
+PackageB/PackageB.csproj → 28.2608.226.47   (bumped — PackageB/ received new commits)
+```
+
+**Notes:**
+- Ignored with a warning if passed without `-m`/`--ismonorepo` (harmless no-op, not an error).
+- Reuses the existing per-directory git-log scoping (`git log -- "<dir>"`) already used by Classic mode
+  for per-directory commit counting — no new git-scanning logic.
+
 ---
 
 ## Command-Line Parameters - Complete Reference
@@ -864,6 +906,113 @@ pipeline {
 
 ---
 
+#### `--generate-changelog`
+
+**Opt-in (default OFF) — does not affect default CLI behavior.**
+
+**Description**: After a successful versioning run, generate/update `CHANGELOG.md` at the repository root from native [Conventional Commits](https://www.conventionalcommits.org/) since the last commit that touched `CHANGELOG.md` (full history if the file does not exist yet).
+
+**Purpose**: Produce a human-readable, categorized changelog entry automatically, without any external tooling or Node/npm dependency.
+
+**Default value**: `false` (disabled — `CHANGELOG.md` is never created or modified unless this flag is passed)
+
+**Behavior:**
+- **`false` (default)**: No changelog is generated. Behavior is 100% identical to running Versioner without this flag.
+- **`true`**: After the version calculation completes successfully, Versioner:
+  1. Finds the last commit that touched `CHANGELOG.md` (or uses full history if none / file doesn't exist).
+  2. Parses each commit subject/body as a Conventional Commit (`type(scope)!: description`, with `BREAKING CHANGE:` / `BREAKING-CHANGE:` body markers).
+  3. Groups commits into `### Breaking Changes`, `### Features`, `### Fixes`, `### Other` (only non-empty groups are emitted, in that order).
+  4. Inserts a new `## [<version>] - <yyyy-MM-dd>` entry as the newest entry in `CHANGELOG.md` (creating the file with a standard boilerplate header if it doesn't exist yet).
+  5. If there are no commits since the last changelog entry, the step is skipped silently (no file write, no error).
+- Never crashes the run: if changelog generation fails for any reason, a warning is logged and the process exit code is unaffected (this step runs strictly after the main versioning work has already succeeded).
+- Unparseable commit subjects are never dropped — the full raw subject line is preserved under `### Other`.
+
+**Usage:**
+```bash
+# Generate/update CHANGELOG.md after versioning
+versioner -w . -s --generate-changelog
+```
+
+**Example generated entry:**
+```markdown
+## [1.2026.10.5] - 2026-01-15
+
+### Breaking Changes
+- **api:** remove legacy v1 endpoints (`a1b2c3d`)
+  the /v1/* routes have been removed; use /v2/* instead
+
+### Features
+- **auth:** add OAuth2 device-code flow (`e4f5a6b`)
+
+### Fixes
+- correct off-by-one error in pagination (`c7d8e9f`)
+
+### Other
+- update CI pipeline configuration (`f0a1b2c`)
+```
+
+**Notes:**
+- Does not use Node.js, npm, or any external changelog-generation package — commits are read via `git log` (the same seam used elsewhere in Versioner) and parsed/formatted with pure, dependency-free C# code.
+- Combine with `--stage-for-review` to preview the changelog change together with the version bump before it is applied to the real repository (see below).
+
+---
+
+#### `--stage-for-review` / `--apply-staged`
+
+**Opt-in (default OFF) — does not affect default CLI behavior.**
+
+**Description**: Release-PR-style staging workflow. `--stage-for-review` runs the full versioning pipeline (and, if combined with `--generate-changelog`, the changelog step) against a temporary, throwaway copy of the working tree, then writes only the *changed* files into `<repoRoot>/.versioner-staged/` instead of the real repository — so you can review exactly what would change before committing to it. `--apply-staged` is the companion flag that replays the staged files onto the real repository on explicit request.
+
+**Purpose**: Let CI/CD pipelines or operators preview a version bump (and changelog update) as a reviewable diff — similar to a "release PR" — without any risk of writing to the real repository until explicitly approved via `--apply-staged`.
+
+**Default value**: `false` (disabled — the real repository is versioned directly, exactly as before)
+
+**Behavior:**
+- **`false` (default)**: No staging occurs; `versioner` runs exactly as it always has.
+- **`--stage-for-review true`**:
+  1. Resolves the real repository root, then copies the entire working tree (including `.git`, excluding only build-artifact directories: `bin`, `obj`, `node_modules`, `.vs`, `.vscode`, `.idea`, `TestResults`, `.versioner-staged`) into a temporary directory.
+  2. Runs the real, unmodified versioning engine against that temporary copy only — the real repository is never written to by this step.
+  3. Diffs every file in the temporary copy against the real repository; any file that is new or has different content is copied into `<repoRoot>/.versioner-staged/<relative-path>`.
+  4. Writes `<repoRoot>/.versioner-staged/MANIFEST.json` listing every staged file and whether it was `added` or `modified`, plus the calculated version and a UTC timestamp.
+  5. Prints a console summary of every staged file and the exact `--apply-staged` command to run next.
+  6. The temporary copy is always deleted afterward, regardless of success or failure.
+- **`--apply-staged`** (standalone mode — only `-w`/`--workingfolder` may be combined with it):
+  1. Reads `<repoRoot>/.versioner-staged/MANIFEST.json`.
+  2. Copies each staged file from `.versioner-staged/<relative-path>` onto the real repository at `<relative-path>`, overwriting as needed.
+  3. Prints a summary of applied files. `.versioner-staged/` is left in place afterward for audit/re-apply purposes.
+  4. If no staged changes exist (`.versioner-staged/MANIFEST.json` missing), prints a clear error and exits with code `1`.
+- `--stage-for-review` and `--apply-staged` are mutually exclusive (exit code `406` if both are passed together).
+
+**`.versioner-staged/` directory layout:**
+```
+<repoRoot>/
+  .versioner-staged/
+    MANIFEST.json              # generatedAtUtc, repoVersion, and the list of staged files + action
+    TestProject.csproj         # only the files that actually changed, mirroring their real repo path
+    version.txt
+    CHANGELOG.md                # present only if --generate-changelog was also passed
+```
+
+**Usage:**
+```bash
+# Preview a version bump (and, optionally, the changelog) without touching the real repo
+versioner -w . -s --stage-for-review
+versioner -w . -s --stage-for-review --generate-changelog
+
+# Review the console summary and the files under .versioner-staged/, then apply:
+versioner -w . --apply-staged
+
+# --apply-staged only accepts -w/--workingfolder alongside it (all other flags: exit code 406)
+versioner --apply-staged -w /path/to/repo
+```
+
+**Notes:**
+- The real repository (outside `.versioner-staged/`) is never written to by `--stage-for-review`.
+- The versioning engine itself is not duplicated or reimplemented — the exact same `PrimalPerformer` execution path runs against the temporary copy, so the staged preview is byte-for-byte what a real run would produce.
+- Combine with `--generate-changelog` to preview the `CHANGELOG.md` update as part of the same staged review.
+
+---
+
 #### `-l, --loglevel <level>` (Recommended)
 
 **Description**: Set logging verbosity level.
@@ -944,6 +1093,27 @@ versioner -w . -s -l I
 versioner -w . -m -s -l I
 # All → 5.2601.023.114
 ```
+
+---
+
+#### `--independent-versioning`
+
+**Opt-in (default OFF) — does not affect default CLI behavior. Requires `-m`/`--ismonorepo`.**
+
+**Description**: Within MonoRepo mode, compute an independent version per discovered artifact, scoped
+to that artifact's own subtree's Git history, instead of one shared repository-wide version. See the
+"MonoRepo Mode — Independent Per-Artifact Versioning" subsection under Operating Modes above for full
+details.
+
+**Default value**: `false` (disabled — MonoRepo mode computes one shared version, exactly as before)
+
+**Usage:**
+```bash
+versioner -w . -m --independent-versioning -s -l I
+```
+
+**Notes:**
+- Has no effect (prints a warning and is ignored) when `-m`/`--ismonorepo` is not also passed.
 
 ---
 
@@ -1723,6 +1893,9 @@ versioner -w . -s -u config.json --errors-as-warnings -l I
 
 ### ProjectOverride.json Format
 
+A damaged/unparseable copy of this file aborts the run unless `--resilient` is passed (see
+[`--resilient`](#--resilient)).
+
 ```json
 {
   "Major": 1,      // Override X component (0 = don't override)
@@ -1931,6 +2104,340 @@ appVersion: "28.2601.114"
 
 ---
 
+## Extending Versioner: Ecosystem Plugins
+
+The 5 built-in ecosystem versioners (Go, Java, Python, Rust, and YAML/Helm — see
+[Supported Project Types](#supported-project-types)) all implement a single formal contract:
+`IEcosystemVersioner`. At startup, Versioner discovers every implementation of this interface via
+reflection — both from its own built-in assembly and, optionally, from an `plugins/` directory
+placed next to the `versioner` executable. This means third parties can add support for a new
+ecosystem simply by dropping a compiled `.dll` into that folder — **no registration code, no
+recompiling Versioner, no configuration changes required.**
+
+### The `IEcosystemVersioner` contract
+
+```csharp
+namespace AnubisWorks.Tools.Versioner.Interfaces
+{
+    public interface IEcosystemVersioner
+    {
+        /// Short, stable identifier for the ecosystem (e.g. "Go", "Python"). Used for logging/registry lookup.
+        string EcosystemName { get; }
+
+        /// True when this versioner recognizes the given project file by name and can process it.
+        bool CanHandle(string filePath);
+
+        /// Applies the given version (plus build label / git hash context) to the project file at filePath.
+        void ApplyVersion(string filePath, string version, string buildLabel, string gitHash);
+
+        /// Reads the current version from the given project file, or null if absent/unparsable.
+        string? GetCurrentVersion(string filePath);
+    }
+}
+```
+
+### Example: adding Swift Package Manager support
+
+Below is a minimal, complete, compilable implementation that adds support for `Package.swift`
+files. Package it as a class library referencing `AnubisWorks.Tools.Versioner` (for the
+`IEcosystemVersioner` interface), build it, and copy the resulting `.dll` into the `plugins/`
+folder next to the `versioner` executable — that's the entire integration step.
+
+```csharp
+using System.IO;
+using System.Text.RegularExpressions;
+using AnubisWorks.Tools.Versioner.Interfaces;
+
+namespace MyCompany.Versioner.Plugins.Swift
+{
+    /// <summary>
+    /// Adds Swift Package Manager (Package.swift) support to Versioner.
+    /// Drop the compiled DLL into the "plugins/" folder next to the versioner
+    /// executable — it is auto-discovered at startup, no registration needed.
+    /// </summary>
+    public class SwiftPackageVersioner : IEcosystemVersioner
+    {
+        public string EcosystemName => "Swift";
+
+        public bool CanHandle(string filePath)
+            => Path.GetFileName(filePath).Equals("Package.swift", System.StringComparison.OrdinalIgnoreCase);
+
+        public void ApplyVersion(string filePath, string version, string buildLabel, string gitHash)
+        {
+            var content = File.ReadAllText(filePath);
+
+            // Package.swift does not have a native "version" field, but many projects
+            // track one via a marker comment: "// version: X.Y.Z"
+            var pattern = @"(//\s*version:\s*)([^\r\n]+)";
+            var replacement = $"$1{version}";
+
+            content = Regex.IsMatch(content, pattern)
+                ? Regex.Replace(content, pattern, replacement)
+                : $"// version: {version}{System.Environment.NewLine}{content}";
+
+            File.WriteAllText(filePath, content);
+        }
+
+        public string? GetCurrentVersion(string filePath)
+        {
+            var content = File.ReadAllText(filePath);
+            var match = Regex.Match(content, @"//\s*version:\s*([^\r\n]+)");
+            return match.Success ? match.Groups[1].Value.Trim() : null;
+        }
+    }
+}
+```
+
+Once the DLL is in `plugins/`, Versioner's reflection-based `EcosystemVersionerRegistry` picks it
+up automatically on the next run, alongside the 5 built-in ecosystem versioners — no further
+configuration is required.
+
+---
+
+## Self-Verification, Constellation Mode & Provenance Embedding
+
+Three additional, additive/opt-in capabilities layered on top of the core versioning engine —
+none of them change the behavior of a default `versioner` invocation. All three are deterministic,
+rule-based, code-only (no LLM/AI-inference component anywhere in Versioner).
+
+---
+
+#### `--verify`
+
+**Opt-in (default OFF) — does not affect default CLI behavior.**
+
+**Description**: Read-only self-verification. Recomputes the version that *should* exist for the
+current git HEAD — using the exact same calculation engine as a normal run (`PrimalPerformer`,
+run against a throwaway temporary copy of the repository, never the real one) — and compares it
+against the version actually recorded in `.versioner-result.json`. Reports a clear PASS/MISMATCH
+result and exits accordingly.
+
+**Purpose**: Catch drift or tampering between what git history implies the version should be and
+what is actually checked in — e.g. a hand-edited `.versioner-result.json`, a stale result file
+from before the last commit, or an out-of-band modification to a version-bearing file.
+
+**Default value**: `false` (disabled — passing `--verify` runs *only* the verification check; no
+normal versioning occurs in that invocation)
+
+**Behavior:**
+- **`false` (default)**: No verification occurs; `versioner` runs exactly as it always has.
+- **`true`**: Instead of versioning the real repository, Versioner:
+  1. Resolves the git repository root from `-w`/`--workingfolder`.
+  2. Reads `.versioner-result.json` at the repository root. If it does not exist, exits with a
+     clear error and code `9` — `--verify` needs a prior recorded run to compare against.
+  3. Copies the entire working tree (including `.git`, same exclusions as `--stage-for-review`:
+     `bin`, `obj`, `node_modules`, `.vs`, `.vscode`, `.idea`, `TestResults`, `.versioner-staged`)
+     into a temporary directory and runs the real, unmodified versioning engine against that copy
+     only — the real repository is **never** written to.
+  4. Compares the recomputed version against `.versioner-result.json`'s `rootVersion`.
+  5. Prints `VERIFY: PASS — ...` and exits `0` on a match, or `VERIFY: MISMATCH — ...` and exits
+     `8` on a mismatch.
+  6. The temporary copy is always deleted afterward, regardless of outcome.
+- Recomputation reuses the same `-m`/`--versionitems`/`--projectfile`/`--allslnlocations`/
+  `--prereleasesuffix`/`--definedpatch`/`--versiononlyprops` flags passed alongside `--verify`, so
+  pass `--verify` with the same flags you normally version that repository with.
+- For safety, `--setprojectguid` and `--configuration-repository` are always disabled during
+  recomputation (they have side effects outside the versioned repository itself — a shared
+  project-GUID file or an external config repo — and must never fire during a read-only check);
+  neither affects the computed version number.
+- **Known scope limit, inherited from Versioner's own preservation design**: the Major.Minor
+  (`X.Y`) segments are preserved-from-file by design once set (see
+  [Version Preservation Logic](#version-preservation-logic)) — they are not independently
+  re-derived from git. The Patch.Hotfix (`Z.W`) segments are **always** recalculated purely from
+  git commit history and can never be silently tampered with undetected. `--verify` inherits this
+  existing, protected behavior rather than altering it.
+- `--verify` cannot be combined with `--stage-for-review`, `--apply-staged`, or
+  `--produceimagetag-only` (exit code `406` if combined).
+
+**Usage:**
+```bash
+# Normal run first (produces .versioner-result.json)
+versioner -w . -s
+
+# Later — verify the checked-in version still matches what git history implies
+versioner -w . --verify
+echo $?   # 0 = match, 8 = mismatch, 9 = no .versioner-result.json to compare against
+```
+
+**Notes:**
+- Never writes, creates, or modifies any file in the real repository under any outcome.
+- The versioning engine itself is not duplicated or reimplemented — the exact same
+  `PrimalPerformer` execution path is used to recompute the version.
+
+---
+
+#### `--constellation-manifest`
+
+**Opt-in (default empty) — does not affect default CLI behavior.**
+
+**Description**: Reads a JSON manifest listing sibling repositories and their expected compatible
+version ranges, resolves each sibling's current version (read-only), and prints a compatibility
+report. Runs *in addition to* the current repository's own normal versioning — it never alters or
+gates that flow.
+
+**Purpose**: Give a monorepo-adjacent "constellation" of independently-versioned sibling repos a
+lightweight way to see, at versioning time, whether they are still within each other's declared
+compatible version ranges — without building a general dependency-resolution engine.
+
+**Default value**: `""` (empty — disabled)
+
+**Manifest schema** (minimal, by design):
+```json
+{
+  "repos": [
+    { "path": "../other-service", "minVersion": "28.2600.0.0" },
+    { "path": "../shared-lib", "minVersion": "28.2500.0.0", "maxVersion": "28.2699.999.999" }
+  ]
+}
+```
+- `path` — required. Resolved **relative to the manifest file's own directory** (not the current
+  repository root).
+- `minVersion` / `maxVersion` — both optional. Segments are compared numerically
+  (`Major.Minor.Patch.Hotfix` or `Major.Minor.Patch`, whichever the sibling uses); a missing bound
+  means "no constraint on that side." Pre-release/build-metadata suffixes (`-rc1`, `+abc1234`) are
+  stripped before comparison.
+
+**Behavior:**
+- **empty (default)**: No constellation check occurs.
+- **set**: After the current repository's own versioning completes successfully, for each sibling
+  entry:
+  1. If the resolved path does not exist, or is not a git repository → status `NOT FOUND`.
+  2. Else, reads the sibling's own `.versioner-result.json` if present (no recomputation needed).
+  3. Else, computes the sibling's version read-only (same throwaway-temp-copy technique as
+     `--verify`), in **Classic mode** by default — for a MonoRepo-mode sibling that has never been
+     run with `-m`, run `versioner -m -s` in it once so `.versioner-result.json` exists;
+     constellation mode will then read that directly instead of guessing its mode.
+  4. Compares the resolved version against `minVersion`/`maxVersion` → `IN RANGE` / `OUT OF RANGE`.
+  5. Prints one report line per sibling. Never mutates any sibling repository.
+- Never fatal: any failure (bad manifest JSON, missing manifest file, etc.) logs a warning and is
+  printed as a non-fatal `CONSTELLATION: WARNING — ...` line; the current repository's own
+  versioning result and exit code are unaffected.
+
+**Usage:**
+```bash
+versioner -w . -s --constellation-manifest=./constellation.json
+```
+
+**Example output:**
+```
+CONSTELLATION: 3 sibling repo(s) checked (manifest: /repo/constellation.json)
+  [IN RANGE    ] ../other-service               version=28.2601.10.2 minVersion=28.2600.0.0 maxVersion=(none)
+  [OUT OF RANGE] ../shared-lib                  version=27.9912.1.1 minVersion=28.2500.0.0 maxVersion=28.2699.999.999
+  [NOT FOUND   ] ../deprecated-service          path does not exist: /deprecated-service
+```
+
+**Notes:**
+- Genuinely minimal by design: a manifest reader + version comparator + report printer — not a
+  general dependency-resolution engine.
+- Pure additive read-and-report — never touches the current repository's own versioning flow.
+
+---
+
+#### `--embed-provenance`
+
+**Opt-in (default OFF) — does not affect default CLI behavior.**
+
+**Description**: After a successful versioning run, shells out to the existing
+[`scripts/_generateProvenance.sh`](#supply-chain-security) (added in the supply-chain-security
+phase — see [Supply Chain Security](#supply-chain-security)) to produce a SLSA/in-toto provenance
+statement for the primary versioned project file, then embeds a reference to it into the version
+metadata already being written.
+
+**Purpose**: Let a version bump carry a durable, verifiable link to its own provenance statement,
+using the exact same `ChangeHash:...,BuildLabel:...` metadata convention Versioner already writes
+into the `Description` field of SDK-style `.csproj`/`.props` files.
+
+**Default value**: `false` (disabled)
+
+**Behavior:**
+- **`false` (default)**: No provenance statement is generated; behavior is 100% identical to
+  running Versioner without this flag.
+- **`true`**: After the version calculation completes successfully:
+  1. Reads `.versioner-result.json` to identify the primary versioned project file. Requires the
+     result file — do not combine with `--no-result-file`.
+  2. Shells out to `scripts/_generateProvenance.sh --artifact <project-file> --output
+     DEPLOYMENT/provenance/versioning-<shorthash>.intoto.jsonl` (does not duplicate the script's
+     logic in C#).
+  3. Computes the sha256 of the resulting statement file and records it as a `provenance` block
+     (`statementPath`, `sha256`) inside `.versioner-result.json` — this happens for every
+     ecosystem, unconditionally.
+  4. For `.csproj`/`.props` targets specifically, additionally appends
+     `,ProvenanceHash:<sha256>` to the project's existing `<Description>` element — the same field
+     that already carries `ChangeHash:<hash>,BuildLabel:<label>` when `HashAsDescription` is
+     enabled (the default). Idempotent: skipped if a `ProvenanceHash:` segment is already present.
+  5. Never fatal: if the script is missing, fails, or any step errors, a warning is printed and
+     logged and the process exit code is unaffected — this step runs strictly after the main
+     versioning work has already succeeded, exactly like `--generate-changelog`.
+
+**Usage:**
+```bash
+versioner -w . -s --embed-provenance
+```
+
+**Example resulting `Description` value** (SDK-style `.csproj`, `HashAsDescription` default ON):
+```
+ChangeHash:a1b2c3d,BuildLabel:28.2601.10.2|ProvenanceHash:9f8e7d6c5b4a3928...
+```
+
+**Notes:**
+- Never duplicates `_generateProvenance.sh`'s logic — shells out to the existing script, same
+  pattern already used elsewhere in this repo for `git` and `gitleaks`.
+- Combine with `--generate-changelog` and/or `--stage-for-review` to preview the full set of
+  version-bump side effects together.
+
+---
+
+#### `--resilient`
+
+**Opt-in (default OFF) — does not affect default CLI behavior.**
+
+**Description**: If the GUIDs file (`-f`/`--projectsguidconfig`), the project settings file
+(`-u`/`--customprojectconfig`), or a `ProjectOverride.json` configuration file is present but
+damaged/unparseable (invalid JSON), print a console error identifying the file and the parse
+failure, then skip only the functionality that depends on that specific file — instead of
+aborting the entire run.
+
+**Purpose**: Let a run complete on whatever legitimate work it can still do (version calculation,
+file bumping, etc.) even when one auxiliary configuration file has been corrupted, truncated, or
+hand-edited incorrectly, rather than failing the whole CI/CD step over a single bad file.
+
+**Default value**: `false` (disabled — current fail-fast behavior is preserved)
+
+**Behavior:**
+- **`false` (default)**: A damaged GUIDs file, project settings file, or `ProjectOverride.json`
+  causes the run to abort with `CRITICAL ERROR: <ExceptionType>` and exit code `1` — unchanged
+  from current behavior.
+- **`true`**: For each of the three files, if it exists but fails to parse:
+  1. A red `ERROR (--resilient): ... is damaged and will be skipped: '<path>'` message (with
+     reason and disabled effect) is printed to `Console.Error`.
+  2. Only that file's functionality is disabled for this run:
+     - GUIDs file damaged → GUID-based operations (`-g`/`--setprojectguid`) are turned off, no
+       `.csproj`/`.sln` project GUIDs are read or written.
+     - Project settings file damaged → the custom per-project directory settings from `-u` are
+       ignored (falls back to default commit-counting behavior).
+     - `ProjectOverride.json` damaged → that file's Major/Minor/Patch/Hotfix override is ignored
+       (version is computed by the normal algorithm instead); a damaged **local**
+       `ProjectOverride.json` (Classic mode, artifact directory) falls back to checking the
+       **global** `ProjectOverride.json` (repository root) instead of skipping overrides
+       entirely.
+  3. The rest of the run proceeds normally.
+
+**Usage:**
+```bash
+versioner -w . -s --resilient -f ./projectguids.json -g -u ./customprojectconfig.json
+```
+
+**Notes:**
+- Different from `--errors-as-warnings`: that flag tolerates a **missing** `-u`/`-f` file (path
+  does not exist at all — checked before `PrimalPerformer.Execute()` even starts). `--resilient`
+  tolerates a file that **exists but fails to parse** (checked deeper in the pipeline, at the
+  point each file is actually deserialized). The two flags are independent and can be combined.
+- `ProjectOverride.json` has no CLI path flag — it is auto-discovered in the artifact directory
+  (Classic mode, local override) and/or the repository root (global override); see
+  [Version Override System](#version-override-system).
+
+---
+
 ## Configuration Files
 
 ### CustomProjectSettings.json
@@ -1938,6 +2445,9 @@ appVersion: "28.2601.114"
 **Purpose**: Define which directories contribute to commit count for each project.
 
 **Location**: Repository root or path specified via `-u`
+
+A damaged/unparseable copy of this file aborts the run unless `--resilient` is passed (see
+[`--resilient`](#--resilient)).
 
 **Format:**
 ```json
@@ -1975,6 +2485,9 @@ appVersion: "28.2601.114"
 **Purpose**: Maintain stable project GUIDs (auto-managed by Versioner).
 
 **Location**: Repository root or path specified via `-f`
+
+A damaged/unparseable copy of this file aborts the run unless `--resilient` is passed (see
+[`--resilient`](#--resilient)).
 
 **Format (auto-generated):**
 ```json
@@ -2621,6 +3134,9 @@ versioner -w . -s -l V
 | 406 | Parameter validation failed | Check command-line parameters |
 | 500 | Internal error | Report bug with verbose logs |
 | 501 | Invalid VersionItems parameter | Check `--versionitems` value |
+| 7 | `--consistency-check` found version mismatches across discovered projects | Investigate the reported violations |
+| 8 | `--verify` found a mismatch between the recomputed version and `.versioner-result.json` | Investigate drift/tampering; re-run versioner to resynchronize |
+| 9 | `--verify` found no `.versioner-result.json` to compare against | Run versioner at least once (without `--no-result-file`) first |
 
 ---
 
@@ -2640,6 +3156,67 @@ versioner -w . -s -l V
 - .NET version
 - Command used
 - Full error output with `-l V`
+
+### Security
+
+- Never commit credentials, tokens, or API keys. Files matching `.nuget-api-key`
+  and `.nuget-api-key.*` are gitignored — pass keys via CI secret variables
+  (`NUGET_API_KEY`) or `--api-key` at publish time instead.
+- Every CI pipeline (`azure-pipelines.yml`, `.gitlab-ci.yml`, `Jenkinsfile`,
+  `teamcity/versioner-build.xml`) runs a mandatory secret-scanning gate
+  (`scripts/_secretScan.sh`, powered by [gitleaks](https://github.com/gitleaks/gitleaks))
+  as its first step, before any build/publish/docker step. Config: `.gitleaks.toml`.
+- To scan locally: `./scripts/_secretScan.sh`.
+- To report a security issue, open a [GitHub Issue](https://github.com/anubisworks/Versioner/issues)
+  marked `security`.
+
+#### Supply Chain Security
+
+Three additional, additive/opt-in scripts generate supply-chain security artifacts for
+tagged releases in all 4 CI pipelines (`azure-pipelines.yml`, `.gitlab-ci.yml`,
+`Jenkinsfile`, `teamcity/versioner-build.xml`), run after the existing publish/docker
+steps. None of them gate the build, and none run automatically on developer machines.
+
+- **SBOM** — `scripts/_generateSbom.sh` produces a [CycloneDX](https://cyclonedx.org/)
+  Software Bill of Materials (`bom.json`, CycloneDX JSON format) via the pinned
+  `CycloneDX` dotnet tool (v6.2.0). Output lands in `DEPLOYMENT/sbom/`.
+  Inspect it with any CycloneDX-compatible viewer, or `python3 -m json.tool bom.json` /
+  `jq . bom.json` for a raw look.
+- **Signing** — `scripts/_signArtifacts.sh` signs a `.nupkg` (as a blob) or a Docker
+  image reference using [cosign](https://github.com/sigstore/cosign) (v3.1.3) in
+  **keyless (Sigstore) mode only** — there is no private key material, keystore, or
+  `--key` flag anywhere in this repo's signing path. Output (signature bundles) lands
+  in `DEPLOYMENT/signatures/`. Keyless signing requires an OIDC identity (an ambient
+  provider cosign auto-detects, or an explicit `--identity-token` / `$COSIGN_IDENTITY_TOKEN`).
+  None of the 4 CI pipelines have ambient Sigstore OIDC wired yet, so without a supplied
+  token the script reaches cosign's interactive device-flow prompt and — bounded by a
+  configurable `--timeout` (default 20s) so it never hangs a pipeline — exits 2
+  ("skipped", non-fatal). CI treats exit 2 as an acceptable outcome and does not fail
+  the build; only a hard failure (exit 1) is a real error. A consumer verifies a
+  produced signature bundle with:
+  ```bash
+  cosign verify-blob \
+    --bundle Versioner.Cli.<version>.nupkg.bundle \
+    --certificate-identity <signer-identity> \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    Versioner.Cli.<version>.nupkg
+  ```
+  (the exact `--certificate-identity` / `--certificate-oidc-issuer` values depend on
+  whichever OIDC provider eventually mints the signing identity in CI).
+- **Provenance** — `scripts/_generateProvenance.sh` writes a single
+  [in-toto Statement v1](https://in-toto.io/Statement/v1) / [SLSA Provenance v1](https://slsa.dev/provenance/v1)
+  JSON line (`<artifact>.intoto.jsonl`) describing the artifact's sha256 digest, git
+  commit/ref/repository, and CI builder id. Output lands in `DEPLOYMENT/provenance/`.
+  This is intentionally a **basic/simplified** attestation — not a full SLSA Level 3
+  builder integration. Inspect it with `python3 -m json.tool <file>.intoto.jsonl` or `jq .`.
+
+All three artifact directories (`DEPLOYMENT/sbom/`, `DEPLOYMENT/signatures/`,
+`DEPLOYMENT/provenance/`) are also uploaded as CI build artifacts for each pipeline.
+
+- **Version-embedded provenance** — the CLI flag `--embed-provenance` calls this same
+  `scripts/_generateProvenance.sh` directly (no duplicated logic) at versioning time and embeds a
+  `ProvenanceHash:<sha256>` reference into the version metadata itself. See
+  [`--embed-provenance`](#self-verification-constellation-mode--provenance-embedding) for details.
 
 ---
 
