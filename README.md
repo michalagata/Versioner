@@ -1010,6 +1010,7 @@ versioner --apply-staged -w /path/to/repo
 - The real repository (outside `.versioner-staged/`) is never written to by `--stage-for-review`.
 - The versioning engine itself is not duplicated or reimplemented — the exact same `PrimalPerformer` execution path runs against the temporary copy, so the staged preview is byte-for-byte what a real run would produce.
 - Combine with `--generate-changelog` to preview the `CHANGELOG.md` update as part of the same staged review.
+- **Special files are skipped, never opened.** The working-tree copy (and every other file enumeration: `--verify`, constellation, artifact discovery) copies regular files only. Unix domain sockets, FIFOs (named pipes), character/block devices and dangling symlinks are skipped with a `Skipping <reason>: <path>` warning line; symlinks to directories or special files are skipped too, while live symlinks to regular files are followed and copied. The real entries are left untouched. On Unix this uses an `lstat`/`stat` probe (no `open`), so a FIFO can no longer hang the run. `.versionerignore` still applies only to artifact discovery, not to the copy.
 
 ---
 
@@ -2108,11 +2109,13 @@ appVersion: "28.2601.114"
 
 The 5 built-in ecosystem versioners (Go, Java, Python, Rust, and YAML/Helm — see
 [Supported Project Types](#supported-project-types)) all implement a single formal contract:
-`IEcosystemVersioner`. At startup, Versioner discovers every implementation of this interface via
-reflection — both from its own built-in assembly and, optionally, from an `plugins/` directory
-placed next to the `versioner` executable. This means third parties can add support for a new
+`IEcosystemVersioner`. At startup, Versioner registers the built-in implementations and then discovers
+additional ones by reflection in an optional `plugins/` directory placed next to the `versioner`
+executable. This means third parties can add support for a new
 ecosystem simply by dropping a compiled `.dll` into that folder — **no registration code, no
 recompiling Versioner, no configuration changes required.**
+
+Plugins are unavailable in trimmed builds (`PublishTrimmed=true`): the `plugins/` directory is ignored there.
 
 ### The `IEcosystemVersioner` contract
 
@@ -2188,7 +2191,7 @@ namespace MyCompany.Versioner.Plugins.Swift
 }
 ```
 
-Once the DLL is in `plugins/`, Versioner's reflection-based `EcosystemVersionerRegistry` picks it
+Once the DLL is in `plugins/`, Versioner's `EcosystemVersionerRegistry` picks it
 up automatically on the next run, alongside the 5 built-in ecosystem versioners — no further
 configuration is required.
 
@@ -2227,6 +2230,7 @@ normal versioning occurs in that invocation)
      clear error and code `9` — `--verify` needs a prior recorded run to compare against.
   3. Copies the entire working tree (including `.git`, same exclusions as `--stage-for-review`:
      `bin`, `obj`, `node_modules`, `.vs`, `.vscode`, `.idea`, `TestResults`, `.versioner-staged`)
+     (regular files only: sockets, FIFOs, devices and dangling symlinks are skipped with a warning)
      into a temporary directory and runs the real, unmodified versioning engine against that copy
      only — the real repository is **never** written to.
   4. Compares the recomputed version against `.versioner-result.json`'s `rootVersion`.
@@ -2435,6 +2439,82 @@ versioner -w . -s --resilient -f ./projectguids.json -g -u ./customprojectconfig
 - `ProjectOverride.json` has no CLI path flag — it is auto-discovered in the artifact directory
   (Classic mode, local override) and/or the repository root (global override); see
   [Version Override System](#version-override-system).
+
+#### `--no-cinfo`
+
+**Type**: Boolean flag
+**Default**: `false` (build information is generated)
+**Description**: Turns off both outputs described below.
+
+**`CInfo.json`** is written next to each versioned project file and overwritten on every run:
+
+```json
+{
+  "version": "28.2612.340.5-beta",
+  "assemblyVersion": "28.2612.340.5",
+  "gitCommit": "6d34b08c0f1a4e7b9d2c3a5f8e1b4d7a9c0e2f13",
+  "gitBranch": "master",
+  "buildTimeUtc": "2026-12-08T10:15:30.1234567Z"
+}
+```
+
+- `version` carries the pre-release suffix when one is set; otherwise it equals `assemblyVersion`.
+- `gitCommit` and `gitBranch` are empty when git cannot provide them. `gitBranch` is also empty with
+  a detached HEAD, which is common on CI agents.
+- No file is written for Dockerfiles, `.props` files or YAML files other than a Helm `Chart.yaml`.
+  A directory with several project files gets one `CInfo.json`.
+- The build time changes on every run, so add `CInfo.json` to `.gitignore` unless you want it
+  committed.
+- `--stage-for-review` stages the file like any other change; `--verify` writes nothing.
+
+**Legacy AssemblyInfo**: a non-SDK-style `.csproj` without `AssemblyInfo.cs` or
+`Properties/AssemblyInfo.cs` gets `Properties/AssemblyInfo.cs` and the matching `Compile` item.
+A project that already compiles an `AssemblyInfo.cs` from another location is left alone.
+SDK-style projects never get this file, because the SDK generates the attributes itself.
+
+```bash
+versioner -w . -s --no-cinfo
+```
+
+#### `--cinfo-ts-file`
+
+**Type**: String (a plain file name, no path)
+**Default**: `assemblyinfo.ts`
+**Description**: Name of the TypeScript build information file that Versioner keeps up to date in
+Angular projects. It is part of the build information of `--no-cinfo`, so `--no-cinfo` turns it off too.
+
+A project counts as Angular when its folder, or a `ClientApp` folder next to the project file, has an
+`angular.json` or a `package.json` that mentions `@angular/core`.
+
+- **Existing file**: the file is searched under the Angular root (case-insensitive name;
+  `node_modules`, `dist`, `.angular`, `bin`, `obj`, `.git` and nested projects with their own
+  `package.json` are skipped). When it contains `class CIInfo`, only the values are replaced; the
+  quote style and everything else in the file stay as they are. A file with that name but no
+  `class CIInfo` is left alone.
+- **No file**: `src/<name>` is created from the template below.
+- The commit is the first six characters of `HEAD`, or `000000` when git cannot provide it.
+  `Description` comes from `description` in the project's `package.json` (empty when absent).
+
+```ts
+export class CIInfo {
+  Commit: string = '6d34b0';
+  BuildLabel: string = 'REV_20261209_1055_6d34b0';
+  Description: string = 'Web client';
+  AssemblyVersion: string = '28.2612.340.5';
+  FileVersion: string = '28.2612.340.5';
+  InformationalVersion: string = '28.2612.340.5-beta';
+}
+```
+
+The command line option wins over the built-in default (`VersioningBaseConfiguration.CInfoTsFile`).
+Versioner no longer reads a general configuration file, so there is no file-based setting for it. A
+name with a path separator, `.` or `..` is refused with a warning (`CInfo.json` is still written).
+The older `CommitInformation` file written by the `ClientApp/src/assemblyinfo.ts` rule is not touched
+once the file contains `class CIInfo`.
+
+```bash
+versioner -w . -s --cinfo-ts-file=buildinfo.ts
+```
 
 ---
 

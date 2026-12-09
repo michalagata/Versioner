@@ -235,6 +235,16 @@ dotnet test Tests/Versioner.Tests.csproj -c Release
 dotnet test Tests/Versioner.Tests.csproj --collect:"XPlat Code Coverage"
 ```
 
+### Test isolation (no tracked files may change)
+
+Versioner rewrites csproj, `.bak`, `package.json` and `.versioner-result.json` files in its
+working folder, so a test run must never point `-w` / `WorkingFolder` at the real checkout.
+Tests that run `Program.Main` or `PrimalPerformer` use `Tests/Helper/TempGitRepo.cs`
+(`CreateMinimal()` or `CreateFromDirectory(...)`): a disposable git repo under the OS temp folder.
+`SharedComponents` copies `ExampleFiles` into such a repo for every mocked configuration, and the
+copies are removed on test-process exit. After `dotnet test`, `git status --short` must list only
+intentional source edits.
+
 ### Integration Tests
 
 ```bash

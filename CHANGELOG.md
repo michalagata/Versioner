@@ -5,6 +5,92 @@ All notable changes to Versioner will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Build information files (BL-037)**: every run writes `CInfo.json` (`version`, `assemblyVersion`, `gitCommit`, `gitBranch`, `buildTimeUtc`) next to each versioned project file, and creates `Properties/AssemblyInfo.cs` plus its `Compile` item for legacy (non-SDK) C# projects that have none. Both are on by default; `--no-cinfo` turns them off.
+- **Angular `assemblyinfo.ts` build information (BL-038)**: in Angular projects every run updates the `CIInfo` TypeScript class (`Commit`, `BuildLabel`, `Description`, `AssemblyVersion`, `FileVersion`, `InformationalVersion`) in `assemblyinfo.ts`, found by name under the Angular root, and creates `src/assemblyinfo.ts` when none exists. `--cinfo-ts-file` selects another file name; `--no-cinfo` turns it off. The legacy `CommitInformation` rewrite skips files that contain `class CIInfo`.
+
+### Fixed
+- **`--stage-for-review` wrote the real GUIDs file (BL-030)**: with `-g` and an absolute `-f` path inside the repository, the preview run updated the real file. It now updates the temporary copy, and the change is staged under `.versioner-staged/` like any other. A relative `-f` was not affected. A path outside the repository is still used as given.
+- **`--stage-for-review` and `--verify` configuration errors (BL-023)**: messages name the file in the real repository instead of the temporary copy, and both modes honour `--resilient`.
+- **Null or wrongly shaped configuration files (BL-024)**: `null` lists or list elements in the `-f` and `-u` files (for example `{"ProjectSettings": null}`) give the short configuration error instead of a crash with a stack trace. Valid JSON of the wrong shape (for example `[]`) says the content does not have the expected structure, without .NET type names.
+- **Machine-specific paths in tests (BL-026)**: the test suite no longer depends on the author's checkout location or on `git` being at `/usr/bin/git`.
+- **An unreadable GUIDs file (`-f`), custom settings file (`-u`) or `ProjectOverride.json` crashed with a stack trace (BL-020).** An empty, malformed, `null` or access-denied file now ends the run with exit code 1 and a three-line message: the file and its role, the reason (line and column for JSON errors) and how to fix it. `--resilient` still skips the file and continues; a `null` file is now skipped too.
+- **`-f /abs/path` and `-u /abs/path` (space-separated) were ignored on Unix (BL-021).** The path was parsed as another switch. The same applies to every other option that takes a value, such as `-w` and `-p`. A registered `/switch` after such an option is still a switch.
+- **Build-script unit-test gate failed with a varying number of tests (BL-1694).** Two causes. (1) `PrimalPerformer.Run` never reset the process-global `State` project-GUID bookkeeping (`MaintainProjectGuids`, `ProjectGuidsConfigurationFile`, `ProjGuidsConfiguration.StateChanged`) when `-g` was not given, and never cleared `StateChanged` after writing the GUIDs file. In a long-lived process (the xUnit run, any hosted use) a run with `-g -f=<file>` left a stale file path behind; a later run then tried to write that stale file (often in an already-deleted temp directory) and exited 1 with `Error writing to file`. State is now reset at the start of every run, cleared after the write, and the write is skipped when no GUIDs file is configured. (2) `cleanup_bak_files` in `scripts/_common.sh` deleted git-tracked `*.bak` files (committed fixtures); it now removes only untracked `.bak` files and reports how many tracked ones it kept.
+  New test: `ProjectGuidStateIsolationTests` (fails without the `PrimalPerformer` fix with the stale-write error, passes with it).
+- **`--stage-for-review`, `--apply-staged`, `--verify` and constellation runs failed or hung on special files in the working tree** (LLMRouter BL-1565 / BL-1471). The tree copy used `Directory.GetFiles` + `File.Copy`, which tries to open every entry: a Unix domain socket aborted the copy (`System.IO.IOException: The system cannot open the device or file specified`), a FIFO blocked forever on `open()`, and a dangling symlink threw `FileNotFoundException`. All file enumeration and copying now goes through the new `SafeTreeCopier` / `FileSystemEntryClassifier` (`Core/Helper`), which classifies each entry with `lstat`/`stat` (runtime shim `libSystem.Native`, no `open`) and copies regular files only. Sockets, FIFOs, character/block devices, dangling symlinks and symlinks to directories or special files are skipped with a `Skipping <reason>: <path>` warning; live symlinks to regular files are still followed. `FileOperations.FindFiles` (artifact discovery) applies the same filter. If the native shim is unavailable the previous managed behaviour is used. Windows is unaffected.
+  New tests: `SpecialFileSkippingTests` (socket + FIFO + dangling symlink in a temp git repo through the real CLI in a child process, copier and classifier unit tests; skipped on Windows).
+
+## [28.2604.240.90] - 2026-09-02
+
+### Fixed
+- **CRITICAL: `RemoveIllegalPathCharacters` crashed on every invocation on Linux x64 CI agents.**
+  Real incident: `MagSoft_Apps_DeveloperStats_Build` and `MagSoft_Apps_AgentForge_Build` (and, by
+  the same shared "Versioner (Unified)" TeamCity recipe, every other MagSoft_Apps Linux CI pipeline)
+  failed their "Version" step on every run since at least 2026-08-23 with
+  `ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter
+  'length')` inside `System.Text.RegularExpressions.RegexReplacement.ReplaceSimpleText`, called from
+  `RemoveIllegalPathCharacters` → `RemoveIllegalCharactersPath` → `PrimalPerformer..ctor`. Reproduced
+  deterministically on the actual TeamCity Linux build agents (Alpine x64 containers on a KVM host
+  lacking x86-64-v2/AVX2, `teamcity-linux-1`/`teamcity-linux-2` on dock.anubisworks.net) — crashed on
+  every invocation regardless of working-folder content (even an empty directory), and did NOT
+  reproduce on macOS (osx-arm64). Root-caused by rebuilding the exact same code without
+  `RegexOptions.Compiled` and confirming the crash disappears — narrowing it to a platform/JIT-specific
+  defect in .NET's `RegexOptions.Compiled` (Reflection.Emit-based) regex compilation on that Linux x64
+  environment. Fix: removed `RegexOptions.Compiled` from the single-character-class, single-use regex
+  in `RemoveIllegalPathCharacters` (it was matching just `Path.GetInvalidPathChars()`, i.e. `\0` on
+  Unix, built and used exactly once per CLI invocation — `Compiled` mode bought nothing here and
+  isn't needed for correctness). All 62 existing `StringExtensionsTests` pass unchanged.
+  Deployed fix directly to `/opt/buildagent/tools/Versioner/` on both affected TeamCity Linux agents
+  (previous buggy install backed up alongside, not deleted) pending the next official Linux tool
+  package rebuild/redistribution.
+
+## [28.2604.227.115] - 2026-08-17
+
+### Fixed
+- **`--help`/`-?` no longer runs a real versioning pass.** The `ArgsInterceptor<ConfigurationsArgs>`
+  instance used for real argument parsing was never configured with `SetupHelp`, so an unrecognized
+  `--help`/`-?` was silently ignored (did not set `result.HasErrors`) and execution fell through to a
+  real versioning run against `WorkingFolder` defaulting to the current directory. `Cli/Program.cs`
+  now short-circuits on `-?`/`--help`/`help` immediately after argument normalization, before
+  `Parse()` runs, printing help and returning `0` with zero filesystem/git side effects.
+- **`HelpPrinter.Print<T>` now reflects the real configured option set.** The generic overload was
+  discarding its own parameter and building an unconfigured throwaway `ArgsInterceptor<T>` instead of
+  reusing the caller's already-configured instance — help text is now accurate.
+
+## [28.2606.155.183] - 2026-06-04
+
+### Added
+- **`Cli/appsettings.json` ships with the binary** and is the operator-editable source
+  of truth for `ArtifactDiscovery.DefaultExclusions`. Search order: current working
+  directory → `AppContext.BaseDirectory` → compiled-in floor. Missing or malformed
+  config falls back to the compiled list and logs a warning — discovery never crashes
+  on bad config.
+- **Internal test constructor on `ArtifactDiscoveryService`**: accepts an explicit
+  exclusion override (`IEnumerable<string>?`), bypassing the file lookup. Lets tests
+  pin the exclusion list deterministically; `null` selects the production load path.
+
+### Fixed
+- **Versioner crashed on caches like `.angular/cache/.../package.json`** (real K8SManager
+  pipeline incident, Exit 602). `LoadDefaultExclusions` now skips modern web caches and
+  build outputs:
+  - JS frameworks: `.angular`, `.next`, `.nuxt`, `.svelte-kit`, `.astro`, `.cache`,
+    `.parcel-cache`, `.turbo`, `.vite`, `.docusaurus`, `.storybook-out`
+  - Generic output: `dist`, `out`, `build`, `.output`
+  - Coverage/test: `coverage`, `.nyc_output`, `.coverage`, `htmlcov`, `.pytest_cache`,
+    `.mypy_cache`, `.ruff_cache`, `.tox`
+  - Python: `__pycache__`, `venv`, `.venv`
+  - JVM/Rust: `target`, `.gradle`, `build-cache`
+  - Go/PHP: `vendor`
+  - iOS/Xcode: `Pods`, `Carthage`, `DerivedData`, `.swiftpm`, `.build`
+  - Infra: `.terraform`, `.serverless`, `.vercel`, `.netlify`
+  - IDE/SCM: `.hg`, `.svn`, `.vs`, `.idea`, `.vscode-test`, `.history`, `.tmp`
+  - Node siblings: `.pnp`, `.pnpm-store`, `.yarn`
+- 48 new unit tests in `ArtifactDiscoveryServiceTests` (46 `[InlineData]` rows covering
+  every new exclusion + 2 dedicated tests for the override constructor).
+
 ## [28.2604.104.175] - 2026-04-14
 
 ### Fixed
